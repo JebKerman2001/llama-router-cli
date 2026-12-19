@@ -53,11 +53,13 @@ git diff | llama 9b "Review this diff"
 # Multimodal vision prompt
 llama 4b -i photo.png "Describe this image"
 
-# Embeddings (vector JSON)
+# Embeddings (one-shot vector JSON, or interactive corpus/cosine REPL)
 llama embed embed-gemma "hello world"
+llama embed-gemma
 
-# Reranking / scoring documents
+# Reranking / scoring (one-shot, or interactive query REPL)
 llama rerank rerank-bge "capital of France" "Berlin" "Paris is the capital of France"
+llama rerank-bge
 
 # Structured decision / classification
 llama decide 4b "Is Python dynamically typed?" --choices yes,no

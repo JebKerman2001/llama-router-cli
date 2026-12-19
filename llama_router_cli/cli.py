@@ -148,6 +148,26 @@ def pull_models(target: str | None) -> int:
         return 1
 
 
+def _launch_interactive(
+    resolved: str,
+    models: list[dict[str, object]],
+    args: argparse.Namespace,
+) -> int:
+    info = next((m for m in models if m["id"] == resolved), None)
+    caps = (info.get("capabilities") or ["chat"]) if info else ["chat"]
+    if "embed" in caps:
+        from .specialized_repl import run_embed_repl
+
+        return run_embed_repl(resolved)
+    if "rerank" in caps:
+        from .specialized_repl import run_rerank_repl
+
+        return run_rerank_repl(resolved, top_n=args.top_n)
+    from .repl import run_repl
+
+    return run_repl(resolved, args.system, args.no_think, args.temp)
+
+
 def cmd_embed(args: argparse.Namespace) -> int:
     import httpx
     from .client import embed_texts, fetch_models, prepare_model_if_needed, resolve_model
@@ -158,6 +178,21 @@ def cmd_embed(args: argparse.Namespace) -> int:
     query, *texts = args.prompt
     if not texts and not sys.stdin.isatty():
         texts = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+    if not texts and sys.stdin.isatty():
+        try:
+            resolved = resolve_model(query, fetch_models(), capability="embed")
+            if not resolved:
+                return 0
+            prepare_model_if_needed(resolved)
+            from .specialized_repl import run_embed_repl
+
+            return run_embed_repl(resolved)
+        except httpx.HTTPError as exc:
+            print(conn_error(exc), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     if not texts:
         print("Usage: llama embed <model> <text...> (or pipe lines on stdin)", file=sys.stderr)
         return 1
@@ -187,6 +222,24 @@ def cmd_rerank(args: argparse.Namespace) -> int:
         resolve_model,
     )
 
+    if not args.prompt:
+        print("Usage: llama rerank <model> [query] [docs...]", file=sys.stderr)
+        return 1
+    if len(args.prompt) == 1 and sys.stdin.isatty():
+        try:
+            resolved = resolve_model(args.prompt[0], fetch_models(), capability="rerank")
+            if not resolved:
+                return 0
+            prepare_model_if_needed(resolved)
+            from .specialized_repl import run_rerank_repl
+
+            return run_rerank_repl(resolved, top_n=args.top_n)
+        except httpx.HTTPError as exc:
+            print(conn_error(exc), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     if len(args.prompt) < 2:
         print("Usage: llama rerank <model> <query> [docs...]", file=sys.stderr)
         return 1
@@ -458,12 +511,7 @@ def main() -> int:
     if args.model == "chat":
         try:
             models = fetch_models()
-            chat_models = [
-                m
-                for m in display_models(models)
-                if "chat" in (m.get("capabilities") or ["chat"])
-            ]
-            chosen = select_model(chat_models or display_models(models), filter_display=False)
+            chosen = select_model(models)
         except httpx.HTTPError as exc:
             print(conn_error(exc), file=sys.stderr)
             return 1
@@ -474,10 +522,11 @@ def main() -> int:
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        return run_repl(chosen, args.system, args.no_think, args.temp)
+        return _launch_interactive(chosen, models, args)
 
     try:
-        resolved = resolve_model(args.model, fetch_models(), capability="chat")
+        models = fetch_models()
+        resolved = resolve_model(args.model, models)
     except httpx.HTTPError as exc:
         print(conn_error(exc), file=sys.stderr)
         return 1
@@ -530,4 +579,4 @@ def main() -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-    return run_repl(resolved, args.system, args.no_think, args.temp)
+    return _launch_interactive(resolved, models, args)
