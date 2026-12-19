@@ -1,0 +1,340 @@
+"""HTTP client for llama-server router endpoints."""
+
+import json
+import sys
+import threading
+import time
+
+import httpx
+
+from .config import (
+    conn_error,
+    dir_bytes,
+    extract_hf_repo,
+    fmt_bytes,
+    get_base_url,
+    hf_blobs_dir,
+    hf_is_cached,
+)
+from .ui import c, display_models, select_model, use_color
+
+
+def fetch_models() -> list[dict[str, object]]:
+    resp = httpx.get(f"{get_base_url()}/v1/models", timeout=10.0)
+    resp.raise_for_status()
+    raw = resp.json().get("data") or []
+
+    cache_ids = {
+        m.get("id") for m in raw if m.get("source") == "cache" and m.get("id")
+    }
+    models: list[dict[str, object]] = []
+    for m in raw:
+        st = m.get("status")
+        if isinstance(st, dict):
+            status_val = st.get("value") or "unknown"
+            args_list = st.get("args") or []
+        else:
+            status_val = st or "unknown"
+            args_list = []
+        source = m.get("source") or "unknown"
+        hf_repo = extract_hf_repo(args_list)
+        cached = (
+            source == "cache"
+            or (hf_repo in cache_ids)
+            or hf_is_cached(hf_repo if isinstance(hf_repo, str) else None)
+        )
+        blobs_dir = hf_blobs_dir(hf_repo if isinstance(hf_repo, str) else None)
+        models.append(
+            {
+                "id": m.get("id") or "",
+                "status": status_val,
+                "source": source,
+                "hf_repo": hf_repo,
+                "cached": cached,
+                "size_bytes": dir_bytes(blobs_dir),
+            }
+        )
+    return models
+
+
+def resolve_model(query: str, models: list[dict[str, object]]) -> str | None:
+    display = display_models(models)
+    exact = next((m for m in display if m["id"] == query), None)
+    if exact:
+        return str(exact["id"])
+
+    q = query.lower()
+    matches = [m for m in display if q in str(m["id"]).lower()]
+    if not matches:
+        raise RuntimeError(f"Unknown model '{query}'. Run 'llama list' to see presets.")
+    if len(matches) == 1:
+        return str(matches[0]["id"])
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return select_model(matches, filter_display=False)
+    names = ", ".join(str(m["id"]) for m in matches)
+    raise RuntimeError(f"Ambiguous model '{query}'; matches: {names}")
+
+
+def unload_model(model: str) -> None:
+    resp = httpx.post(
+        f"{get_base_url()}/models/unload", json={"model": model}, timeout=15.0
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(
+            f"Failed to unload '{model}': HTTP {resp.status_code}: {resp.text}"
+        )
+
+
+def ensure_model_ready(model: str, unload_after: bool = False) -> None:
+    models = fetch_models()
+    info = next((m for m in models if m["id"] == model), None)
+    if info is None:
+        raise RuntimeError(f"Unknown model '{model}'. Run 'llama list' to see presets.")
+
+    if info["status"] == "loaded":
+        if unload_after:
+            unload_model(model)
+        else:
+            print(f"Model '{model}' is already loaded.", file=sys.stderr)
+        return
+
+    blobs_dir = hf_blobs_dir(
+        info["hf_repo"] if isinstance(info["hf_repo"], str) else None
+    )
+    load_error: list[str] = []
+
+    def _trigger_load() -> None:
+        try:
+            with httpx.Client(timeout=None) as client:
+                resp = client.post(
+                    f"{get_base_url()}/models/load", json={"model": model}
+                )
+                if resp.status_code >= 400:
+                    body = resp.text.strip()
+                    if "already" not in body.lower():
+                        load_error.append(f"HTTP {resp.status_code}: {body}")
+        except httpx.HTTPError as exc:
+            load_error.append(str(exc))
+
+    if info["status"] != "loading":
+        t = threading.Thread(target=_trigger_load, daemon=True)
+        t.start()
+
+    saw_loading = info["status"] == "loading"
+    prev_bytes = dir_bytes(blobs_dir)
+    prev_time = time.monotonic()
+    last_line_len = 0
+
+    try:
+        while True:
+            time.sleep(2.0)
+            if load_error:
+                if last_line_len:
+                    sys.stderr.write("\n")
+                raise RuntimeError(f"Failed to load '{model}': {load_error[0]}")
+
+            current = next((m for m in fetch_models() if m["id"] == model), None)
+            status = str(current["status"]) if current else "unknown"
+
+            now = time.monotonic()
+            cur_bytes = dir_bytes(blobs_dir)
+            dt = max(now - prev_time, 0.001)
+            rate_mb_s = max(cur_bytes - prev_bytes, 0) / dt / (1024**2)
+            prev_bytes = cur_bytes
+            prev_time = now
+
+            if status == "loading":
+                saw_loading = True
+
+            msg = (
+                f"\rDownloading/loading {model}... "
+                f"{fmt_bytes(cur_bytes, empty='0.0 MB')} ({rate_mb_s:.1f} MB/s) [{status}]"
+            )
+            pad = " " * max(last_line_len - len(msg), 0)
+            sys.stderr.write(msg + pad)
+            sys.stderr.flush()
+            last_line_len = len(msg)
+
+            if status == "loaded":
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+                print(f"Model '{model}' is ready.", file=sys.stderr)
+                break
+
+            if saw_loading and status == "unloaded":
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+                raise RuntimeError(
+                    f"Model '{model}' failed to load (returned to unloaded). "
+                    "Check 'journalctl --user -u llama-server.service'."
+                )
+    except KeyboardInterrupt:
+        if last_line_len:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        raise RuntimeError(f"Interrupted while loading '{model}'.")
+
+    if unload_after:
+        unload_model(model)
+
+
+def prepare_model_if_needed(model: str) -> None:
+    try:
+        models = fetch_models()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(conn_error(exc)) from exc
+    info = next((m for m in models if m["id"] == model), None)
+    if info is None:
+        raise RuntimeError(f"Unknown model '{model}'. Run 'llama list' to see presets.")
+    if not info["cached"] or info["status"] == "loading":
+        if not info["cached"]:
+            print(
+                f"Model '{model}' is not cached locally; downloading from Hugging Face...",
+                file=sys.stderr,
+            )
+        ensure_model_ready(model, unload_after=False)
+
+
+def stream_chat(
+    model: str,
+    messages: list[dict[str, str]],
+    no_think: bool = False,
+    temperature: float | None = None,
+    show_stats: bool = False,
+) -> str:
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if no_think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if temperature is not None:
+        payload["temperature"] = temperature
+
+    content_parts: list[str] = []
+    in_thinking = False
+    think_at_line_start = True
+    use_ansi = use_color(sys.stdout)
+    use_spinner = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    spinner_stop = threading.Event()
+    spinner_cleared = threading.Event()
+    first_token = False
+    start_time = time.monotonic()
+    completion_tokens = 0
+    tok_per_sec: float | None = None
+
+    def _spin() -> None:
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        i = 0
+        while not spinner_stop.is_set():
+            sys.stderr.write(
+                f"\r{c('2', f'{frames[i % len(frames)]} Waiting for {model}...', sys.stderr)}"
+            )
+            sys.stderr.flush()
+            i += 1
+            spinner_stop.wait(0.08)
+        sys.stderr.write("\r\x1b[K")
+        sys.stderr.flush()
+        spinner_cleared.set()
+
+    def _clear_spinner() -> None:
+        if use_spinner and not spinner_stop.is_set():
+            spinner_stop.set()
+            spinner_cleared.wait(timeout=0.5)
+
+    if use_spinner:
+        threading.Thread(target=_spin, daemon=True).start()
+
+    try:
+        with httpx.Client(timeout=None) as client:
+            with client.stream(
+                "POST", f"{get_base_url()}/v1/chat/completions", json=payload
+            ) as resp:
+                if resp.status_code >= 400:
+                    _clear_spinner()
+                    body = resp.read().decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+                    raw = line[6:]
+                    if raw == "[DONE]":
+                        break
+                    chunk = json.loads(raw)
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict) and usage.get("completion_tokens"):
+                        completion_tokens = int(usage["completion_tokens"])
+                    timings = chunk.get("timings")
+                    if isinstance(timings, dict):
+                        if timings.get("predicted_n"):
+                            completion_tokens = int(timings["predicted_n"])
+                        if timings.get("predicted_per_second"):
+                            tok_per_sec = float(timings["predicted_per_second"])
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+
+                    think = delta.get("reasoning_content")
+                    if think:
+                        if not first_token:
+                            _clear_spinner()
+                            first_token = True
+                        if not in_thinking:
+                            if use_ansi:
+                                sys.stdout.write(
+                                    "\033[2m┌─ thinking\033[0m\n\033[2m│ \033[3m"
+                                )
+                            in_thinking = True
+                        if use_ansi:
+                            sys.stdout.write(
+                                think.replace("\n", "\033[0m\n\033[2m│ \033[3m")
+                            )
+                            think_at_line_start = think.endswith("\n")
+                        else:
+                            sys.stdout.write(think)
+                        sys.stdout.flush()
+
+                    text = delta.get("content")
+                    if text:
+                        if not first_token:
+                            _clear_spinner()
+                            first_token = True
+                        if in_thinking:
+                            if use_ansi:
+                                prefix = "" if think_at_line_start else "\n"
+                                sys.stdout.write(
+                                    f"\033[0m{prefix}\033[2m└─ response\033[0m\n"
+                                )
+                            else:
+                                sys.stdout.write("\n\n")
+                            in_thinking = False
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+                        content_parts.append(text)
+    finally:
+        _clear_spinner()
+        if in_thinking and use_ansi:
+            sys.stdout.write("\033[0m")
+
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+    if show_stats:
+        elapsed = max(time.monotonic() - start_time, 0.001)
+        if completion_tokens:
+            tps = (
+                tok_per_sec
+                if tok_per_sec is not None
+                else (completion_tokens / elapsed)
+            )
+            summary = f"[{completion_tokens} tokens · {tps:.1f} tok/s · {elapsed:.1f}s]"
+        else:
+            summary = f"[{elapsed:.1f}s]"
+        print(c("2", summary, sys.stderr), file=sys.stderr)
+
+    return "".join(content_parts)
