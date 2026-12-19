@@ -51,10 +51,11 @@ def style_status(status: str) -> str:
 
 
 def print_table(rows: list[dict[str, object]]) -> None:
-    headers = ("MODEL", "STATUS", "CACHE", "SIZE")
+    headers = ("MODEL", "TYPE", "STATUS", "CACHE", "SIZE")
     raw_rows = [
         (
             str(m["id"]),
+            ",".join(str(x) for x in (m.get("capabilities") or ["chat"])),
             str(m["status"]),
             "cached" if m["cached"] else "not downloaded",
             fmt_bytes(int(m["size_bytes"])),
@@ -62,21 +63,21 @@ def print_table(rows: list[dict[str, object]]) -> None:
         for m in rows
     ]
     widths = [
-        max([len(headers[i])] + [len(r[i]) for r in raw_rows]) for i in range(4)
+        max([len(headers[i])] + [len(r[i]) for r in raw_rows]) for i in range(5)
     ]
     print(
         f"  {headers[0]:<{widths[0]}}  {headers[1]:<{widths[1]}}  "
-        f"{headers[2]:<{widths[2]}}  {headers[3]}"
+        f"{headers[2]:<{widths[2]}}  {headers[3]:<{widths[3]}}  {headers[4]}"
     )
-    for m_id, status, cache_label, size_str in raw_rows:
-        status_pad = " " * (widths[1] - len(status))
+    for m_id, caps, status, cache_label, size_str in raw_rows:
+        status_pad = " " * (widths[2] - len(status))
         cache_styled = (
             c("36", cache_label) if cache_label == "cached" else c("2", cache_label)
         )
-        cache_pad = " " * (widths[2] - len(cache_label))
+        cache_pad = " " * (widths[3] - len(cache_label))
         print(
-            f"  {m_id:<{widths[0]}}  {style_status(status)}{status_pad}  "
-            f"{cache_styled}{cache_pad}  {size_str}"
+            f"  {m_id:<{widths[0]}}  {c('35', caps)}{' ' * (widths[1] - len(caps))}  "
+            f"{style_status(status)}{status_pad}  {cache_styled}{cache_pad}  {size_str}"
         )
 
 
@@ -139,9 +140,10 @@ def select_model(
         sys.stdout.write(f"\r\x1b[K{c('1', header)}\r\n")
         for i, m in enumerate(display):
             m_id = str(m["id"])
+            caps_lbl = ",".join(str(x) for x in (m.get("capabilities") or ["chat"]))
             cache_lbl = "cached" if m["cached"] else "not downloaded"
             size_lbl = fmt_bytes(int(m["size_bytes"]))
-            meta = f"[{m['status']}, {cache_lbl}, {size_lbl}]"
+            meta = f"[{m['status']}, {caps_lbl}, {cache_lbl}, {size_lbl}]"
             num = f"{i + 1}." if i < 9 else "  "
             if i == idx:
                 line = f"  > {num} {m_id:<{name_width}}  {meta}"

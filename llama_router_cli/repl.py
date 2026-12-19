@@ -8,7 +8,13 @@ import sys
 
 import httpx
 
-from .client import fetch_models, prepare_model_if_needed, resolve_model, stream_chat
+from .client import (
+    build_user_content,
+    fetch_models,
+    prepare_model_if_needed,
+    resolve_model,
+    stream_chat,
+)
 from .config import HISTORY_FILE, conn_error
 from .ui import c, display_models, rl_c, select_model
 
@@ -20,6 +26,7 @@ SLASH_COMMANDS = (
     "/stats",
     "/system",
     "/model",
+    "/image",
     "/copy",
     "/save",
     "/exit",
@@ -93,7 +100,17 @@ def save_conversation(
         parts.append(f"## System\n\n{sys_msg}\n")
     for msg in history:
         role = "User" if msg["role"] == "user" else f"Assistant ({model})"
-        parts.append(f"## {role}\n\n{msg['content']}\n")
+        content = msg["content"]
+        if isinstance(content, list):
+            text_parts = [
+                str(p.get("text", ""))
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            body = "\n".join(text_parts) + " [image attached]"
+        else:
+            body = str(content)
+        parts.append(f"## {role}\n\n{body}\n")
     out_path.write_text("\n".join(parts), encoding="utf-8")
     return out_path
 
@@ -107,6 +124,7 @@ def print_repl_help() -> None:
     print("  /stats            Toggle token/timing stats display")
     print("  /system [text]    Show, set, or clear ('off') system prompt")
     print("  /model [name]     Switch model (opens selector if no name given)")
+    print("  /image <path> [p] Attach image to next message (or send immediately)")
     print("  /copy             Copy last response to clipboard")
     print("  /save [path]      Save conversation to Markdown")
     print("  /exit, /quit      Exit chat (or Ctrl+D)")
@@ -145,7 +163,8 @@ def run_repl(
 
     think_enabled = not no_think
     sys_msg = system_prompt.strip()
-    history: list[dict[str, str]] = []
+    history: list[dict[str, object]] = []
+    pending_images: list[str] = []
 
     meta = (
         f"(thinking: {'on' if think_enabled else 'off'} · "
@@ -219,15 +238,43 @@ def run_repl(
                 except OSError as exc:
                     print(f"Error: {exc}", file=sys.stderr)
                 continue
+            if user_input == "/image" or user_input.startswith("/image "):
+                rest = user_input[6:].strip()
+                if not rest:
+                    print("Usage: /image <path> [prompt]")
+                    continue
+                parts = rest.split(None, 1)
+                img_path = Path(parts[0]).expanduser()
+                if not img_path.is_file():
+                    print(f"Error: Image file not found: {img_path}", file=sys.stderr)
+                    continue
+                if len(parts) == 1:
+                    pending_images.append(str(img_path))
+                    print(f"Attached image: {img_path} (will send with next message).")
+                    continue
+                pending_images.append(str(img_path))
+                user_input = parts[1].strip()
             if user_input == "/model" or user_input.startswith("/model "):
                 query = user_input[6:].strip()
                 try:
                     models = fetch_models()
-                    cached_model_ids = [str(m["id"]) for m in display_models(models)]
+                    chat_models = [
+                        m
+                        for m in display_models(models)
+                        if "chat" in (m.get("capabilities") or ["chat"])
+                    ]
+                    cached_model_ids = [str(m["id"]) for m in chat_models]
                     if not query:
-                        new_model = select_model(models, current=model) or ""
+                        new_model = (
+                            select_model(
+                                chat_models or display_models(models),
+                                current=model,
+                                filter_display=False,
+                            )
+                            or ""
+                        )
                     else:
-                        new_model = resolve_model(query, models) or ""
+                        new_model = resolve_model(query, models, capability="chat") or ""
                 except httpx.HTTPError as exc:
                     print(conn_error(exc), file=sys.stderr)
                     continue
@@ -257,7 +304,17 @@ def run_repl(
                     print("Nothing to retry.")
                     continue
             else:
-                history.append({"role": "user", "content": user_input})
+                if pending_images:
+                    try:
+                        content = build_user_content(user_input, pending_images)
+                    except Exception as exc:
+                        print(f"Error: {exc}", file=sys.stderr)
+                        pending_images.clear()
+                        continue
+                    pending_images.clear()
+                    history.append({"role": "user", "content": content})
+                else:
+                    history.append({"role": "user", "content": user_input})
 
             req_messages = (
                 [{"role": "system", "content": sys_msg}] + history

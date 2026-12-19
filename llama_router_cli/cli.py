@@ -1,11 +1,12 @@
 """CLI entry point and subcommands (with lazy httpx imports)."""
 
 import argparse
+import json
 import sys
 
 from . import __version__
 from .config import conn_error, get_base_url, set_base_url
-from .ui import display_models, print_table, select_model
+from .ui import c, display_models, print_table, select_model
 
 
 def list_models() -> int:
@@ -21,14 +22,14 @@ def list_models() -> int:
     print(f"Models on {get_base_url()}:")
     print_table(display_models(models))
     print("\nUsage:")
-    print("  llama chat [-s SYSTEM] [--no-think]      Pick a model from a menu")
-    print(
-        "  llama <model> [-s SYSTEM] [--no-think]   Interactive chat (supports substrings)"
-    )
-    print("  llama <model> \"<prompt>\"                 One-shot prompt (or pipe stdin)")
-    print("  llama ps                                 Show loaded/loading models")
-    print("  llama pull [model|all]                   Pre-download model(s) into cache")
-    print("  llama stop [model|all]                   Unload model(s) to free VRAM")
+    print("  llama chat [-s SYSTEM] [--no-think]      Pick a chat model from a menu")
+    print("  llama <model> [-i IMG] \"<prompt>\"        One-shot chat (or pipe stdin)")
+    print("  llama embed <model> [text...]            Compute embeddings (JSON)")
+    print("  llama rerank <model> <query> [docs...]   Rerank documents by relevance")
+    print("  llama decide <model> <prompt>            Structured choice classification")
+    print("  llama complete <model> [prompt...]       Raw /v1/completions streaming")
+    print("  llama infill <model> <prefix> --suffix s FIM /infill code completion")
+    print("  llama ps / pull [m|all] / stop [m|all]   Manage loaded/cached models")
     print("  llama completion <bash|zsh|fish>         Print shell completion script")
     return 0
 
@@ -147,6 +148,151 @@ def pull_models(target: str | None) -> int:
         return 1
 
 
+def cmd_embed(args: argparse.Namespace) -> int:
+    import httpx
+    from .client import embed_texts, fetch_models, prepare_model_if_needed, resolve_model
+
+    if not args.prompt:
+        print("Usage: llama embed <model> [text...]", file=sys.stderr)
+        return 1
+    query, *texts = args.prompt
+    if not texts and not sys.stdin.isatty():
+        texts = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+    if not texts:
+        print("Usage: llama embed <model> <text...> (or pipe lines on stdin)", file=sys.stderr)
+        return 1
+    try:
+        resolved = resolve_model(query, fetch_models(), capability="embed")
+        if not resolved:
+            return 0
+        prepare_model_if_needed(resolved)
+        vectors = embed_texts(resolved, texts)
+        out = vectors[0] if len(vectors) == 1 and not args.json else vectors
+        print(json.dumps(out))
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_rerank(args: argparse.Namespace) -> int:
+    import httpx
+    from .client import (
+        fetch_models,
+        prepare_model_if_needed,
+        rerank_documents,
+        resolve_model,
+    )
+
+    if len(args.prompt) < 2:
+        print("Usage: llama rerank <model> <query> [docs...]", file=sys.stderr)
+        return 1
+    model_q, search_q, *docs = args.prompt
+    if not docs and not sys.stdin.isatty():
+        docs = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+    if not docs:
+        print("Usage: llama rerank <model> <query> <doc...> (or pipe lines on stdin)", file=sys.stderr)
+        return 1
+    try:
+        resolved = resolve_model(model_q, fetch_models(), capability="rerank")
+        if not resolved:
+            return 0
+        prepare_model_if_needed(resolved)
+        results = rerank_documents(resolved, search_q, docs, top_n=args.top_n)
+        if args.json:
+            print(json.dumps(results, indent=2))
+            return 0
+        for rank, item in enumerate(results, start=1):
+            score = float(item["relevance_score"])
+            doc_preview = str(item["document"]).replace("\n", " ")
+            print(f"{rank:>2}. {c('36', f'{score:+.4f}')}  {doc_preview}")
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    import httpx
+    from .client import decide_choice, fetch_models, prepare_model_if_needed, resolve_model
+
+    if not args.prompt:
+        print("Usage: llama decide <model> <prompt...> [--choices a,b,c]", file=sys.stderr)
+        return 1
+    model_q, *prompt_parts = args.prompt
+    prompt_text = " ".join(prompt_parts).strip()
+    if not prompt_text and not sys.stdin.isatty():
+        prompt_text = sys.stdin.read().strip()
+    if not prompt_text:
+        print("Usage: llama decide <model> <prompt...> (or pipe stdin)", file=sys.stderr)
+        return 1
+    choices = [c_item.strip() for c_item in (args.choices or "yes,no").split(",") if c_item.strip()]
+    if len(choices) < 2:
+        print("Error: --choices must contain at least 2 options.", file=sys.stderr)
+        return 1
+    try:
+        resolved = resolve_model(model_q, fetch_models(), capability="chat")
+        if not resolved:
+            return 0
+        prepare_model_if_needed(resolved)
+        result = decide_choice(resolved, prompt_text, choices, system=args.system)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(result["choice"])
+            if result["reason"]:
+                print(c("2", result["reason"], sys.stderr), file=sys.stderr)
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_complete(args: argparse.Namespace, is_infill: bool = False) -> int:
+    import httpx
+    from .client import complete_text, fetch_models, prepare_model_if_needed, resolve_model
+
+    if not args.prompt:
+        name = "infill" if is_infill else "complete"
+        print(f"Usage: llama {name} <model> [prompt...]", file=sys.stderr)
+        return 1
+    model_q, *prompt_parts = args.prompt
+    prompt_text = " ".join(prompt_parts)
+    if not prompt_text and not sys.stdin.isatty():
+        prompt_text = sys.stdin.read()
+    if is_infill and args.suffix is None:
+        print("Error: llama infill requires --suffix <text>.", file=sys.stderr)
+        return 1
+    try:
+        resolved = resolve_model(model_q, fetch_models(), capability="chat")
+        if not resolved:
+            return 0
+        prepare_model_if_needed(resolved)
+        complete_text(
+            resolved,
+            prompt_text,
+            max_tokens=args.max_tokens,
+            temperature=args.temp,
+            suffix=args.suffix if is_infill else None,
+        )
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="llama",
@@ -154,30 +300,38 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            "  llama list                     List models, status, and cache size\n"
-            "  llama chat                     Pick a model interactively\n"
-            "  llama 4b --no-think \"Hello\"    One-shot prompt (substring match)\n"
-            "  cat err.log | llama 9b \"Fix\"   Pipe stdin with a prompt\n"
-            "  llama pull all                 Pre-download uncached presets\n"
-            "  llama stop all                 Unload active models from VRAM\n"
-            "  llama completion bash          Print bash completion script"
+            "  llama list                              List models, types, status, size\n"
+            "  llama chat                              Pick a chat model interactively\n"
+            "  llama 4b -i photo.png \"Describe this\"   Multimodal vision prompt\n"
+            "  llama embed embed-gemma \"hello world\"   Compute JSON embedding vector\n"
+            "  llama rerank rerank-bge \"q\" \"d1\" \"d2\"   Rerank documents by relevance\n"
+            "  llama decide 4b \"Is it a bug?\"          Classify with --choices a,b,c\n"
+            "  llama complete 4b \"1, 2, 3,\" -n 10      Raw /v1/completions streaming\n"
+            "  llama completion bash                   Print bash completion script"
         ),
     )
     parser.add_argument(
         "model",
         nargs="?",
-        help="Model name/substring, 'chat', 'list'/'ls', 'ps', 'pull', 'stop', or 'completion'",
+        help="Model name/substring, chat, list, ps, pull, stop, embed, rerank, decide, complete, infill, completion",
     )
     parser.add_argument(
         "prompt",
         nargs="*",
-        help="Optional one-shot prompt or subcommand target",
+        help="Optional prompt or subcommand arguments",
     )
     parser.add_argument(
         "-s",
         "--system",
         default="",
-        help="System prompt for one-shot or interactive chat",
+        help="System prompt for chat or decide",
+    )
+    parser.add_argument(
+        "-i",
+        "--image",
+        action="append",
+        default=[],
+        help="Attach image file(s) for vision models (repeatable)",
     )
     parser.add_argument(
         "--no-think",
@@ -190,6 +344,34 @@ def main() -> int:
         type=float,
         default=None,
         help="Sampling temperature (optional)",
+    )
+    parser.add_argument(
+        "-n",
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Max tokens for complete/infill",
+    )
+    parser.add_argument(
+        "--choices",
+        default="",
+        help="Comma-separated choices for decide (default: yes,no)",
+    )
+    parser.add_argument(
+        "--top-n",
+        type=int,
+        default=None,
+        help="Limit number of results returned by rerank",
+    )
+    parser.add_argument(
+        "--suffix",
+        default=None,
+        help="Suffix text for infill (FIM)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output raw JSON for embed, rerank, or decide",
     )
     parser.add_argument(
         "--stats",
@@ -238,6 +420,21 @@ def main() -> int:
             return 1
         return stop_models(args.prompt[0] if args.prompt else None)
 
+    if args.model == "embed":
+        return cmd_embed(args)
+
+    if args.model == "rerank":
+        return cmd_rerank(args)
+
+    if args.model == "decide":
+        return cmd_decide(args)
+
+    if args.model == "complete":
+        return cmd_complete(args, is_infill=False)
+
+    if args.model == "infill":
+        return cmd_complete(args, is_infill=True)
+
     if args.model == "_models":
         from .client import fetch_models
 
@@ -250,6 +447,7 @@ def main() -> int:
 
     import httpx
     from .client import (
+        build_user_content,
         fetch_models,
         prepare_model_if_needed,
         resolve_model,
@@ -259,7 +457,13 @@ def main() -> int:
 
     if args.model == "chat":
         try:
-            chosen = select_model(fetch_models())
+            models = fetch_models()
+            chat_models = [
+                m
+                for m in display_models(models)
+                if "chat" in (m.get("capabilities") or ["chat"])
+            ]
+            chosen = select_model(chat_models or display_models(models), filter_display=False)
         except httpx.HTTPError as exc:
             print(conn_error(exc), file=sys.stderr)
             return 1
@@ -273,7 +477,7 @@ def main() -> int:
         return run_repl(chosen, args.system, args.no_think, args.temp)
 
     try:
-        resolved = resolve_model(args.model, fetch_models())
+        resolved = resolve_model(args.model, fetch_models(), capability="chat")
     except httpx.HTTPError as exc:
         print(conn_error(exc), file=sys.stderr)
         return 1
@@ -300,11 +504,16 @@ def main() -> int:
     else:
         one_shot = prompt_text or stdin_text
 
-    if one_shot:
-        messages: list[dict[str, str]] = []
+    if one_shot or args.image:
+        messages: list[dict[str, object]] = []
         if args.system.strip():
             messages.append({"role": "system", "content": args.system.strip()})
-        messages.append({"role": "user", "content": one_shot})
+        try:
+            user_content = build_user_content(one_shot or "Describe this image.", args.image)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        messages.append({"role": "user", "content": user_content})
         try:
             stream_chat(
                 resolved,

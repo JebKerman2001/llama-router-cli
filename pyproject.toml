@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llama-router-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ollama-like CLI for llama.cpp llama-server router mode"
 readme = "README.md"
 license = { text = "MIT" }

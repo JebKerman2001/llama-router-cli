@@ -1,6 +1,9 @@
 """HTTP client for llama-server router endpoints."""
 
+import base64
 import json
+import mimetypes
+from pathlib import Path
 import sys
 import threading
 import time
@@ -17,6 +20,20 @@ from .config import (
     hf_is_cached,
 )
 from .ui import c, display_models, select_model, use_color
+
+
+def _detect_capabilities(m: dict[str, object], args_list: list[str]) -> list[str]:
+    if "--embedding" in args_list or "--embeddings" in args_list:
+        return ["embed"]
+    if "--rerank" in args_list or "--reranking" in args_list:
+        return ["rerank"]
+    caps = ["chat"]
+    arch = m.get("architecture")
+    modalities = (arch.get("input_modalities") or []) if isinstance(arch, dict) else []
+    sidecars = m.get("sidecars") or []
+    if "image" in modalities or (isinstance(sidecars, list) and "mmproj" in sidecars):
+        caps.append("vision")
+    return caps
 
 
 def fetch_models() -> list[dict[str, object]]:
@@ -52,19 +69,54 @@ def fetch_models() -> list[dict[str, object]]:
                 "hf_repo": hf_repo,
                 "cached": cached,
                 "size_bytes": dir_bytes(blobs_dir),
+                "capabilities": _detect_capabilities(m, args_list),
             }
         )
     return models
 
 
-def resolve_model(query: str, models: list[dict[str, object]]) -> str | None:
+def build_user_content(
+    text: str, image_paths: list[str] | None = None
+) -> str | list[dict[str, object]]:
+    if not image_paths:
+        return text
+    parts: list[dict[str, object]] = [{"type": "text", "text": text}]
+    for raw_path in image_paths:
+        img_path = Path(raw_path).expanduser()
+        if not img_path.is_file():
+            raise RuntimeError(f"Image file not found: {img_path}")
+        mime, _ = mimetypes.guess_type(img_path.name)
+        if not mime or not mime.startswith("image/"):
+            mime = "image/png"
+        b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+        parts.append(
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+        )
+    return parts
+
+
+def resolve_model(
+    query: str,
+    models: list[dict[str, object]],
+    capability: str | None = None,
+) -> str | None:
     display = display_models(models)
+    if capability:
+        filtered = [m for m in display if capability in (m.get("capabilities") or [])]
+        if filtered:
+            display = filtered
     exact = next((m for m in display if m["id"] == query), None)
     if exact:
         return str(exact["id"])
 
     q = query.lower()
     matches = [m for m in display if q in str(m["id"]).lower()]
+    if not matches and capability:
+        all_display = display_models(models)
+        exact = next((m for m in all_display if m["id"] == query), None)
+        if exact:
+            return str(exact["id"])
+        matches = [m for m in all_display if q in str(m["id"]).lower()]
     if not matches:
         raise RuntimeError(f"Unknown model '{query}'. Run 'llama list' to see presets.")
     if len(matches) == 1:
@@ -197,7 +249,7 @@ def prepare_model_if_needed(model: str) -> None:
 
 def stream_chat(
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, object]],
     no_think: bool = False,
     temperature: float | None = None,
     show_stats: bool = False,
@@ -338,3 +390,158 @@ def stream_chat(
         print(c("2", summary, sys.stderr), file=sys.stderr)
 
     return "".join(content_parts)
+
+
+def embed_texts(model: str, texts: list[str]) -> list[list[float]]:
+    payload: dict[str, object] = {"model": model, "input": texts}
+    with httpx.Client(timeout=120.0) as client:
+        resp = client.post(f"{get_base_url()}/v1/embeddings", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        data = resp.json().get("data") or []
+    ordered = sorted(data, key=lambda item: int(item.get("index", 0)))
+    return [list(item.get("embedding") or []) for item in ordered]
+
+
+def rerank_documents(
+    model: str,
+    query: str,
+    documents: list[str],
+    top_n: int | None = None,
+) -> list[dict[str, object]]:
+    payload: dict[str, object] = {
+        "model": model,
+        "query": query,
+        "documents": documents,
+    }
+    if top_n is not None and top_n > 0:
+        payload["top_n"] = top_n
+    with httpx.Client(timeout=120.0) as client:
+        resp = client.post(f"{get_base_url()}/v1/rerank", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        results = resp.json().get("results") or []
+    enriched: list[dict[str, object]] = []
+    for item in results:
+        idx = int(item.get("index", 0))
+        score = float(item.get("relevance_score", 0.0))
+        doc = documents[idx] if 0 <= idx < len(documents) else ""
+        enriched.append({"index": idx, "relevance_score": score, "document": doc})
+    enriched.sort(key=lambda r: float(r["relevance_score"]), reverse=True)
+    return enriched
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def decide_choice(
+    model: str,
+    prompt: str,
+    choices: list[str],
+    system: str = "",
+) -> dict[str, str]:
+    messages: list[dict[str, str]] = []
+    base_sys = (
+        "Classify the user's input into exactly one of the allowed choices "
+        "and provide a brief one-sentence reason."
+    )
+    messages.append(
+        {"role": "system", "content": f"{system.strip()}\n\n{base_sys}" if system.strip() else base_sys}
+    )
+    messages.append({"role": "user", "content": prompt})
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "choice": {"type": "string", "enum": choices},
+            "reason": {"type": "string"},
+        },
+        "required": ["choice", "reason"],
+        "additionalProperties": False,
+    }
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "decision", "schema": schema},
+        },
+    }
+    with httpx.Client(timeout=120.0) as client:
+        resp = client.post(f"{get_base_url()}/v1/chat/completions", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        data = resp.json()
+    choice_obj = (data.get("choices") or [{}])[0]
+    content = str((choice_obj.get("message") or {}).get("content") or "").strip()
+    parsed = json.loads(_strip_json_fences(content))
+    return {
+        "choice": str(parsed.get("choice", "")),
+        "reason": str(parsed.get("reason", "")),
+    }
+
+
+def complete_text(
+    model: str,
+    prompt: str,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    suffix: str | None = None,
+) -> str:
+    if suffix is not None:
+        endpoint = "/infill"
+        payload: dict[str, object] = {
+            "model": model,
+            "input_prefix": prompt,
+            "input_suffix": suffix,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["n_predict"] = max_tokens
+    else:
+        endpoint = "/v1/completions"
+        payload = {"model": model, "prompt": prompt, "stream": True}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+    if temperature is not None:
+        payload["temperature"] = temperature
+
+    parts: list[str] = []
+    with httpx.Client(timeout=None) as client:
+        with client.stream("POST", f"{get_base_url()}{endpoint}", json=payload) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="ignore")
+                raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data: "):
+                    continue
+                raw = line[6:]
+                if raw == "[DONE]":
+                    break
+                chunk = json.loads(raw)
+                text = ""
+                if suffix is not None:
+                    text = str(chunk.get("content") or "")
+                else:
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        text = str(choices[0].get("text") or "")
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    parts.append(text)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return "".join(parts)

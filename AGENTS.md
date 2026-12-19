@@ -7,8 +7,8 @@
 - `llama_router_cli/__init__.py`: Package version (`__version__`).
 - `llama_router_cli/config.py`: URL configuration, env vars (`LLAMA_SERVER_URL`, `HF_HUB_CACHE`/`HF_HOME`, `XDG_CACHE_HOME`), and HF cache/size helpers.
 - `llama_router_cli/ui.py`: TTY-aware ANSI styling, table rendering, and `termios`/`tty` interactive model selector.
-- `llama_router_cli/client.py`: `httpx`-based router API client, model resolution, download progress, and SSE streaming with thinking/response framing.
-- `llama_router_cli/repl.py`: Interactive REPL, `readline` history/Tab completion, `/copy`, `/save`, `/retry`, `/stats`, `/think`, `/system`, `/model`.
+- `llama_router_cli/client.py`: `httpx`-based router API client, capability detection, model resolution, download progress, SSE streaming (`stream_chat`, `complete_text`), multimodal image encoding, `embed_texts`, `rerank_documents`, and `decide_choice`.
+- `llama_router_cli/repl.py`: Interactive REPL, `readline` history/Tab completion, `/image`, `/copy`, `/save`, `/retry`, `/stats`, `/think`, `/system`, `/model`.
 - `llama_router_cli/completion.py`: `bash`, `zsh`, and `fish` completion script generators.
 - `llama_router_cli/cli.py`: `argparse` entry point and subcommands (`lazy`-imports `client`/`repl`/`completion` so `--help`, `--version`, and `completion` skip `httpx`).
 - `llama_router_cli/__main__.py`: Enables `python -m llama_router_cli`.
