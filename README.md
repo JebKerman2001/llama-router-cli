@@ -36,11 +36,14 @@ pip install .
 ## Usage
 
 ```bash
+# Pick any model interactively (chat, embed, or rerank)
+llama
+
 # List presets, load state, cache status, and disk size
 llama list
 
-# Pick a model from an interactive menu
-llama chat
+# Show all commands and examples
+llama -h
 
 # Start interactive chat (supports unambiguous substrings)
 llama 4b

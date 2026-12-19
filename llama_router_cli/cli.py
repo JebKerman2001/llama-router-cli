@@ -21,16 +21,6 @@ def list_models() -> int:
 
     print(f"Models on {get_base_url()}:")
     print_table(display_models(models))
-    print("\nUsage:")
-    print("  llama chat [-s SYSTEM] [--no-think]      Pick a chat model from a menu")
-    print("  llama <model> [-i IMG] \"<prompt>\"        One-shot chat (or pipe stdin)")
-    print("  llama embed <model> [text...]            Compute embeddings (JSON)")
-    print("  llama rerank <model> <query> [docs...]   Rerank documents by relevance")
-    print("  llama decide <model> <prompt>            Structured choice classification")
-    print("  llama complete <model> [prompt...]       Raw /v1/completions streaming")
-    print("  llama infill <model> <prefix> --suffix s FIM /infill code completion")
-    print("  llama ps / pull [m|all] / stop [m|all]   Manage loaded/cached models")
-    print("  llama completion <bash|zsh|fish>         Print shell completion script")
     return 0
 
 
@@ -352,15 +342,27 @@ def main() -> int:
         description="Simple Ollama-like CLI for llama-server router mode.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            "commands:\n"
+            "  llama                                   Open interactive model selector (TTY)\n"
+            "  llama chat [-s SYSTEM] [--no-think]     Open interactive model selector\n"
+            "  llama list | ls                         List models, types, status, and size\n"
+            "  llama ps                                Show loaded/loading models\n"
+            "  llama pull [model|all]                  Pre-download model(s) into cache\n"
+            "  llama stop [model|all]                  Unload model(s) to free VRAM\n"
+            "  llama embed <model> [text...]           Embeddings JSON (or interactive REPL)\n"
+            "  llama rerank <model> [query] [docs...]  Rerank docs (or interactive REPL)\n"
+            "  llama decide <model> <prompt>           Structured choice classification\n"
+            "  llama complete <model> [prompt...]      Raw /v1/completions streaming\n"
+            "  llama infill <model> <prefix> --suffix  FIM /infill code completion\n"
+            "  llama completion <bash|zsh|fish>        Print shell completion script\n"
+            "\n"
             "examples:\n"
-            "  llama list                              List models, types, status, size\n"
-            "  llama chat                              Pick a chat model interactively\n"
+            "  llama                                   Pick any model interactively\n"
             "  llama 4b -i photo.png \"Describe this\"   Multimodal vision prompt\n"
             "  llama embed embed-gemma \"hello world\"   Compute JSON embedding vector\n"
             "  llama rerank rerank-bge \"q\" \"d1\" \"d2\"   Rerank documents by relevance\n"
             "  llama decide 4b \"Is it a bug?\"          Classify with --choices a,b,c\n"
-            "  llama complete 4b \"1, 2, 3,\" -n 10      Raw /v1/completions streaming\n"
-            "  llama completion bash                   Print bash completion script"
+            "  llama complete 4b \"1, 2, 3,\" -n 10      Raw /v1/completions streaming"
         ),
     )
     parser.add_argument(
@@ -455,7 +457,10 @@ def main() -> int:
             return 1
         return print_completion(args.prompt[0])
 
-    if not args.model or args.model in ("list", "ls"):
+    if args.model in ("list", "ls"):
+        return list_models()
+
+    if not args.model and not (sys.stdin.isatty() and sys.stdout.isatty()):
         return list_models()
 
     if args.model == "ps":
@@ -508,7 +513,7 @@ def main() -> int:
     )
     from .repl import run_repl
 
-    if args.model == "chat":
+    if not args.model or args.model == "chat":
         try:
             models = fetch_models()
             chosen = select_model(models)
