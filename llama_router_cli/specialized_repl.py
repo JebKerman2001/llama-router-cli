@@ -7,7 +7,7 @@ import sys
 
 import httpx
 
-from .client import embed_texts, rerank_documents
+from .client import decide_systemone, embed_texts, rerank_documents
 from .config import conn_error
 from .repl import save_readline, setup_readline
 from .ui import c, rl_c
@@ -258,6 +258,113 @@ def run_rerank_repl(model: str, top_n: int | None = None) -> int:
                     score = float(item["relevance_score"])
                     preview = str(item["document"]).replace("\n", " ")
                     print(f"{rank:>2}. {c('36', f'{score:+.4f}')}  {preview}")
+            except httpx.HTTPError as exc:
+                print(conn_error(exc), file=sys.stderr)
+            except Exception as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+    finally:
+        save_readline()
+    return 0
+
+
+DECISION_COMMANDS = (
+    "/help",
+    "/choices",
+    "/mode",
+    "/instructions",
+    "/exit",
+    "/quit",
+)
+
+
+def run_decision_repl(
+    model: str,
+    initial_choices: list[str] | None = None,
+) -> int:
+    setup_readline()
+    _setup_simple_completer(DECISION_COMMANDS)
+    choices = [c_item.strip() for c_item in (initial_choices or ["yes", "no"]) if c_item.strip()]
+    if len(choices) < 2:
+        choices = ["yes", "no"]
+    mode = "choice"
+    instructions = ""
+    prompt_str = f"{rl_c('2', model)} {rl_c('1;35', 'decide> ')}"
+
+    print(
+        f"Decision mode with {model} "
+        f"{c('2', f'(mode={mode}, choices={','.join(choices)}, /help for commands)')}"
+    )
+    try:
+        while True:
+            try:
+                user_input = input(prompt_str).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit"):
+                break
+            if user_input == "/help":
+                print("Commands:")
+                print("  /help                  Show this help")
+                print("  /choices a,b,c         Set allowed choices for choice mode")
+                print("  /mode choice|noul      Switch between multi-choice and yes/no probability")
+                print("  /instructions <t|off>  Set or clear custom question instructions")
+                print("  /exit, /quit           Exit (or Ctrl+D)")
+                continue
+            if user_input == "/choices" or user_input.startswith("/choices "):
+                arg = user_input[8:].strip()
+                if not arg:
+                    print(f"Choices: {', '.join(choices)}")
+                    continue
+                new_choices = [item.strip() for item in arg.split(",") if item.strip()]
+                if len(new_choices) < 2:
+                    print("Error: provide at least 2 comma-separated choices.", file=sys.stderr)
+                    continue
+                choices = new_choices
+                mode = "choice"
+                print(f"Choices updated: {', '.join(choices)}")
+                continue
+            if user_input == "/mode" or user_input.startswith("/mode "):
+                arg = user_input[5:].strip().lower()
+                if arg in ("choice", "noul"):
+                    mode = arg
+                    print(f"Mode: {mode}.")
+                else:
+                    print(f"Mode: {mode} (usage: /mode choice|noul).")
+                continue
+            if user_input == "/instructions" or user_input.startswith("/instructions "):
+                arg = user_input[13:].strip()
+                if not arg:
+                    print(f"Instructions: {instructions or '(default)'}")
+                elif arg.lower() in ("off", "none", "clear"):
+                    instructions = ""
+                    print("Instructions cleared.")
+                else:
+                    instructions = arg
+                    print("Instructions updated.")
+                continue
+
+            try:
+                res = decide_systemone(
+                    model,
+                    user_input,
+                    choices=choices,
+                    instructions=instructions,
+                    noul=(mode == "noul"),
+                )
+                if mode == "noul":
+                    p = float(res["noul"])
+                    print(f"{c('36', f'{p:.4f}')} {c('2', f'({p * 100:.1f}%)')}")
+                else:
+                    winner = str(res["choice"])
+                    probs = dict(res.get("probabilities") or {})
+                    ordered = sorted(probs.items(), key=lambda kv: float(kv[1]), reverse=True)
+                    prob_line = "  ".join(f"{k}: {float(v) * 100:.1f}%" for k, v in ordered)
+                    print(winner)
+                    if prob_line:
+                        print(c("2", prob_line))
             except httpx.HTTPError as exc:
                 print(conn_error(exc), file=sys.stderr)
             except Exception as exc:

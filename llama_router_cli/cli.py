@@ -153,6 +153,15 @@ def _launch_interactive(
         from .specialized_repl import run_rerank_repl
 
         return run_rerank_repl(resolved, top_n=args.top_n)
+    if "decision" in caps:
+        from .specialized_repl import run_decision_repl
+
+        init_choices = (
+            [item.strip() for item in args.choices.split(",") if item.strip()]
+            if args.choices
+            else None
+        )
+        return run_decision_repl(resolved, initial_choices=init_choices)
     from .repl import run_repl
 
     return run_repl(resolved, args.system, args.no_think, args.temp)
@@ -263,27 +272,66 @@ def cmd_rerank(args: argparse.Namespace) -> int:
 
 def cmd_decide(args: argparse.Namespace) -> int:
     import httpx
-    from .client import decide_choice, fetch_models, prepare_model_if_needed, resolve_model
+    from .client import (
+        decide_choice,
+        decide_systemone,
+        fetch_models,
+        prepare_model_if_needed,
+        resolve_model,
+    )
 
     if not args.prompt:
-        print("Usage: llama decide <model> <prompt...> [--choices a,b,c]", file=sys.stderr)
+        print("Usage: llama decide <model> [prompt...] [--choices a,b,c]", file=sys.stderr)
         return 1
     model_q, *prompt_parts = args.prompt
     prompt_text = " ".join(prompt_parts).strip()
-    if not prompt_text and not sys.stdin.isatty():
-        prompt_text = sys.stdin.read().strip()
-    if not prompt_text:
-        print("Usage: llama decide <model> <prompt...> (or pipe stdin)", file=sys.stderr)
-        return 1
     choices = [c_item.strip() for c_item in (args.choices or "yes,no").split(",") if c_item.strip()]
     if len(choices) < 2:
         print("Error: --choices must contain at least 2 options.", file=sys.stderr)
         return 1
+    if not prompt_text and not sys.stdin.isatty():
+        prompt_text = sys.stdin.read().strip()
+    if not prompt_text and sys.stdin.isatty():
+        try:
+            models = fetch_models()
+            resolved = resolve_model(model_q, models, capability="decision")
+            if not resolved:
+                return 0
+            prepare_model_if_needed(resolved)
+            from .specialized_repl import run_decision_repl
+
+            return run_decision_repl(resolved, initial_choices=choices)
+        except httpx.HTTPError as exc:
+            print(conn_error(exc), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    if not prompt_text:
+        print("Usage: llama decide <model> <prompt...> (or pipe stdin)", file=sys.stderr)
+        return 1
     try:
-        resolved = resolve_model(model_q, fetch_models(), capability="chat")
+        models = fetch_models()
+        resolved = resolve_model(model_q, models, capability="decision")
         if not resolved:
             return 0
         prepare_model_if_needed(resolved)
+        info = next((m for m in models if m["id"] == resolved), None)
+        caps = (info.get("capabilities") or []) if info else []
+        if "decision" in caps:
+            result = decide_systemone(
+                resolved, prompt_text, choices=choices, instructions=args.system
+            )
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(result["choice"])
+                probs = dict(result.get("probabilities") or {})
+                ordered = sorted(probs.items(), key=lambda kv: float(kv[1]), reverse=True)
+                if ordered:
+                    prob_line = "  ".join(f"{k}: {float(v) * 100:.1f}%" for k, v in ordered)
+                    print(c("2", prob_line, sys.stderr), file=sys.stderr)
+            return 0
         result = decide_choice(resolved, prompt_text, choices, system=args.system)
         if args.json:
             print(json.dumps(result, indent=2))

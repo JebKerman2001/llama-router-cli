@@ -64,8 +64,9 @@ llama embed-gemma
 llama rerank rerank-bge "capital of France" "Berlin" "Paris is the capital of France"
 llama rerank-bge
 
-# Structured decision / classification
-llama decide 4b "Is Python dynamically typed?" --choices yes,no
+# Structured decision / classification (System One /v1/systemone or chat JSON Schema)
+llama decide kev-4b "Crash on startup" --choices bug,feature,question
+llama kev-4b
 
 # Raw completions and FIM infill
 llama complete 4b "1, 2, 3, 4," -n 10

@@ -27,6 +27,9 @@ def _detect_capabilities(m: dict[str, object], args_list: list[str]) -> list[str
         return ["embed"]
     if "--rerank" in args_list or "--reranking" in args_list:
         return ["rerank"]
+    tags = [str(t).lower() for t in (m.get("tags") or [])] if isinstance(m.get("tags"), list) else []
+    if "decision" in tags or "systemone" in tags:
+        return ["decision"]
     caps = ["chat"]
     arch = m.get("architecture")
     modalities = (arch.get("input_modalities") or []) if isinstance(arch, dict) else []
@@ -490,6 +493,47 @@ def decide_choice(
     return {
         "choice": str(parsed.get("choice", "")),
         "reason": str(parsed.get("reason", "")),
+    }
+
+
+def decide_systemone(
+    model: str,
+    state_text: str,
+    choices: list[str] | None = None,
+    instructions: str = "",
+    noul: bool = False,
+) -> dict[str, object]:
+    if noul:
+        question: dict[str, object] = {
+            "type": "noul",
+            "instructions": instructions.strip() or state_text,
+        }
+    else:
+        clean_choices = choices or ["yes", "no"]
+        question = {
+            "type": "choice",
+            "instructions": instructions.strip() or "Classify the input into the best matching choice.",
+            "criteria": {item: item for item in clean_choices},
+        }
+    payload: dict[str, object] = {
+        "model": model,
+        "state": {"text": state_text},
+        "questions": {"q": question},
+    }
+    with httpx.Client(timeout=120.0) as client:
+        resp = client.post(f"{get_base_url()}/v1/systemone", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        data = resp.json()
+    ans = ((data.get("answers") or {}).get("q") or {})
+    if noul:
+        return {"type": "noul", "noul": float(ans.get("noul", 0.0))}
+    probs = {str(k): float(v) for k, v in (ans.get("probabilities") or {}).items()}
+    return {
+        "type": "choice",
+        "choice": str(ans.get("choice", "")),
+        "probabilities": probs,
+        "confidence": float(ans.get("confidence", 0.0)),
     }
 
 
