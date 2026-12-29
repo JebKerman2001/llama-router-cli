@@ -2,10 +2,11 @@
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 from . import __version__
-from .config import conn_error, get_base_url, set_base_url
+from .config import conn_error, fmt_bytes, get_base_url, set_base_url
 from .ui import c, display_models, print_table, select_model
 
 
@@ -165,6 +166,129 @@ def _launch_interactive(
     from .repl import run_repl
 
     return run_repl(resolved, args.system, args.no_think, args.temp)
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    import httpx
+    from .client import fetch_models, resolve_model
+
+    if not args.prompt:
+        print("Usage: llama info <model> [--json]", file=sys.stderr)
+        return 1
+    try:
+        models = fetch_models()
+        resolved = resolve_model(args.prompt[0], models)
+        if not resolved:
+            return 0
+        info = next((m for m in models if m["id"] == resolved), None)
+        if info is None:
+            print(f"Error: Model '{resolved}' not found.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return 0
+        caps = ", ".join(str(x) for x in (info.get("capabilities") or ["chat"]))
+        in_mod = ", ".join(str(x) for x in (info.get("input_modalities") or []))
+        out_mod = ", ".join(str(x) for x in (info.get("output_modalities") or []))
+        sidecars = ", ".join(str(x) for x in (info.get("sidecars") or []))
+        tags = ", ".join(str(x) for x in (info.get("tags") or []))
+        aliases = ", ".join(str(x) for x in (info.get("aliases") or []))
+        rows = [
+            ("ID", str(info["id"])),
+            ("Source", str(info["source"])),
+            ("Status", str(info["status"])),
+            ("Capabilities", caps),
+            ("Input", in_mod or "-"),
+            ("Output", out_mod or "-"),
+            ("Context", str(info.get("context_length") or "-")),
+            ("HF repo", str(info.get("hf_repo") or "-")),
+            ("Cache", "cached" if info.get("cached") else "not downloaded"),
+            ("Disk size", fmt_bytes(int(info.get("size_bytes") or 0))),
+            ("Sidecars", sidecars or "-"),
+        ]
+        if tags:
+            rows.append(("Tags", tags))
+        if aliases:
+            rows.append(("Aliases", aliases))
+        width = max(len(k) for k, _ in rows)
+        for k, v in rows:
+            print(f"  {c('2', f'{k:<{width}}')}  {v}")
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    import httpx
+    from .audio import record_microphone
+    from .client import (
+        fetch_models,
+        find_audio_model,
+        prepare_model_if_needed,
+        transcribe_audio,
+    )
+
+    try:
+        models = fetch_models()
+        if args.mic:
+            model_q = args.prompt[0] if args.prompt else None
+            resolved = find_audio_model(models, model_q)
+            if not resolved:
+                return 0
+            prepare_model_if_needed(resolved)
+            wav_path = record_microphone(duration=args.duration)
+            try:
+                transcribe_audio(
+                    resolved,
+                    str(wav_path),
+                    language=args.lang,
+                    stream=True,
+                    show_stats=args.stats,
+                )
+                return 0
+            finally:
+                wav_path.unlink(missing_ok=True)
+
+        if not args.prompt:
+            print(
+                "Usage: llama transcribe [model] <audio-file> [prompt...] | llama transcribe --mic [model]",
+                file=sys.stderr,
+            )
+            return 1
+
+        first = Path(args.prompt[0]).expanduser()
+        if len(args.prompt) == 1 or first.is_file():
+            model_q = None
+            audio_file = args.prompt[0]
+            extra_prompt = " ".join(args.prompt[1:]).strip()
+        else:
+            model_q = args.prompt[0]
+            audio_file = args.prompt[1]
+            extra_prompt = " ".join(args.prompt[2:]).strip()
+
+        resolved = find_audio_model(models, model_q)
+        if not resolved:
+            return 0
+        prepare_model_if_needed(resolved)
+        transcribe_audio(
+            resolved,
+            audio_file,
+            language=args.lang,
+            prompt=extra_prompt,
+            stream=True,
+            show_stats=args.stats,
+        )
+        return 0
+    except httpx.HTTPError as exc:
+        print(conn_error(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_embed(args: argparse.Namespace) -> int:
@@ -397,6 +521,9 @@ def main() -> int:
             "  llama ps                                Show loaded/loading models\n"
             "  llama pull [model|all]                  Pre-download model(s) into cache\n"
             "  llama stop [model|all]                  Unload model(s) to free VRAM\n"
+            "  llama info <model> [--json]             Show model metadata and capabilities\n"
+            "  llama transcribe [model] <file>         Transcribe audio file (alias: stt)\n"
+            "  llama transcribe --mic [model]          Record from microphone and transcribe\n"
             "  llama embed <model> [text...]           Embeddings JSON (or interactive REPL)\n"
             "  llama rerank <model> [query] [docs...]  Rerank docs (or interactive REPL)\n"
             "  llama decide <model> <prompt>           Structured choice classification\n"
@@ -407,6 +534,11 @@ def main() -> int:
             "examples:\n"
             "  llama                                   Pick any model interactively\n"
             "  llama 4b -i photo.png \"Describe this\"   Multimodal vision prompt\n"
+            "  llama 4b -f app.py \"Find bugs\"          Attach code, text, image, or audio\n"
+            "  llama transcribe recording.wav          Speech recognition via audio model\n"
+            "  llama transcribe --mic --duration 5     Record 5s from mic and transcribe\n"
+            "  llama 4b --json \"Return {ok: true}\"     Structured JSON output\n"
+            "  llama info gemma4-12b                   Inspect model details\n"
             "  llama embed embed-gemma \"hello world\"   Compute JSON embedding vector\n"
             "  llama rerank rerank-bge \"q\" \"d1\" \"d2\"   Rerank documents by relevance\n"
             "  llama decide 4b \"Is it a bug?\"          Classify with --choices a,b,c\n"
@@ -416,7 +548,7 @@ def main() -> int:
     parser.add_argument(
         "model",
         nargs="?",
-        help="Model name/substring, chat, list, ps, pull, stop, embed, rerank, decide, complete, infill, completion",
+        help="Model name/substring, chat, list, ps, pull, stop, info, transcribe, stt, embed, rerank, decide, complete, infill, completion",
     )
     parser.add_argument(
         "prompt",
@@ -435,6 +567,41 @@ def main() -> int:
         action="append",
         default=[],
         help="Attach image file(s) for vision models (repeatable)",
+    )
+    parser.add_argument(
+        "-a",
+        "--audio",
+        action="append",
+        default=[],
+        help="Attach audio file(s) for audio-capable models (repeatable)",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        action="append",
+        default=[],
+        help="Attach file(s) (text/code, image, or audio) to one-shot prompt (repeatable)",
+    )
+    parser.add_argument(
+        "--mic",
+        action="store_true",
+        help="Record audio from microphone (for transcribe or one-shot chat)",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Recording duration in seconds for --mic",
+    )
+    parser.add_argument(
+        "--lang",
+        default="",
+        help="Language hint for transcribe",
+    )
+    parser.add_argument(
+        "--schema",
+        default="",
+        help="JSON Schema file or inline JSON string for structured chat output",
     )
     parser.add_argument(
         "--no-think",
@@ -474,7 +641,7 @@ def main() -> int:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Output raw JSON for embed, rerank, or decide",
+        help="Output raw JSON for info, embed, rerank, decide, or JSON-mode chat",
     )
     parser.add_argument(
         "--stats",
@@ -526,6 +693,12 @@ def main() -> int:
             return 1
         return stop_models(args.prompt[0] if args.prompt else None)
 
+    if args.model == "info":
+        return cmd_info(args)
+
+    if args.model in ("transcribe", "stt"):
+        return cmd_transcribe(args)
+
     if args.model == "embed":
         return cmd_embed(args)
 
@@ -552,7 +725,9 @@ def main() -> int:
         return 0
 
     import httpx
+    from .audio import classify_attachment, record_microphone
     from .client import (
+        build_response_format,
         build_user_content,
         fetch_models,
         prepare_model_if_needed,
@@ -606,15 +781,50 @@ def main() -> int:
     else:
         one_shot = prompt_text or stdin_text
 
-    if one_shot or args.image:
-        messages: list[dict[str, object]] = []
-        if args.system.strip():
-            messages.append({"role": "system", "content": args.system.strip()})
+    images = list(args.image)
+    audios = list(args.audio)
+    text_files: list[str] = []
+    for raw_f in args.file:
+        kind = classify_attachment(Path(raw_f).expanduser())
+        if kind == "image":
+            images.append(raw_f)
+        elif kind == "audio":
+            audios.append(raw_f)
+        else:
+            text_files.append(raw_f)
+
+    mic_tmp: Path | None = None
+    if args.mic:
         try:
-            user_content = build_user_content(one_shot or "Describe this image.", args.image)
+            mic_tmp = record_microphone(duration=args.duration)
+            audios.append(str(mic_tmp))
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+
+    if one_shot or images or audios or text_files:
+        messages: list[dict[str, object]] = []
+        if args.system.strip():
+            messages.append({"role": "system", "content": args.system.strip()})
+        default_prompt = (
+            "Listen to this audio and respond."
+            if audios and not images
+            else "Describe this image."
+        )
+        try:
+            user_content = build_user_content(
+                one_shot or default_prompt,
+                image_paths=images,
+                audio_paths=audios,
+                text_files=text_files,
+            )
+            response_format = build_response_format(args.json, args.schema)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if mic_tmp is not None:
+                mic_tmp.unlink(missing_ok=True)
         messages.append({"role": "user", "content": user_content})
         try:
             stream_chat(
@@ -623,6 +833,7 @@ def main() -> int:
                 no_think=args.no_think,
                 temperature=args.temp,
                 show_stats=args.stats,
+                response_format=response_format,
             )
             return 0
         except httpx.HTTPError as exc:

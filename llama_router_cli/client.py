@@ -10,6 +10,7 @@ import time
 
 import httpx
 
+from .audio import encode_audio_file
 from .config import (
     conn_error,
     dir_bytes,
@@ -36,6 +37,8 @@ def _detect_capabilities(m: dict[str, object], args_list: list[str]) -> list[str
     sidecars = m.get("sidecars") or []
     if "image" in modalities or (isinstance(sidecars, list) and "mmproj" in sidecars):
         caps.append("vision")
+    if "audio" in modalities:
+        caps.append("audio")
     return caps
 
 
@@ -64,6 +67,7 @@ def fetch_models() -> list[dict[str, object]]:
             or hf_is_cached(hf_repo if isinstance(hf_repo, str) else None)
         )
         blobs_dir = hf_blobs_dir(hf_repo if isinstance(hf_repo, str) else None)
+        arch = m.get("architecture") if isinstance(m.get("architecture"), dict) else {}
         models.append(
             {
                 "id": m.get("id") or "",
@@ -73,18 +77,40 @@ def fetch_models() -> list[dict[str, object]]:
                 "cached": cached,
                 "size_bytes": dir_bytes(blobs_dir),
                 "capabilities": _detect_capabilities(m, args_list),
+                "context_length": m.get("context_length"),
+                "input_modalities": list(arch.get("input_modalities") or []),
+                "output_modalities": list(arch.get("output_modalities") or []),
+                "sidecars": list(m.get("sidecars") or []),
+                "tags": list(m.get("tags") or []),
+                "aliases": list(m.get("aliases") or []),
             }
         )
     return models
 
 
 def build_user_content(
-    text: str, image_paths: list[str] | None = None
+    text: str,
+    image_paths: list[str] | None = None,
+    audio_paths: list[str] | None = None,
+    text_files: list[str] | None = None,
 ) -> str | list[dict[str, object]]:
-    if not image_paths:
-        return text
-    parts: list[dict[str, object]] = [{"type": "text", "text": text}]
-    for raw_path in image_paths:
+    combined = text
+    if text_files:
+        blocks: list[str] = []
+        for raw_path in text_files:
+            file_path = Path(raw_path).expanduser()
+            if not file_path.is_file():
+                raise RuntimeError(f"File not found: {file_path}")
+            content = file_path.read_text(encoding="utf-8", errors="replace")
+            blocks.append(f"--- {file_path.name} ---\n```\n{content}\n```")
+        attachments_text = "\n\n".join(blocks)
+        combined = f"{combined}\n\n{attachments_text}" if combined else attachments_text
+
+    if not image_paths and not audio_paths:
+        return combined
+
+    parts: list[dict[str, object]] = [{"type": "text", "text": combined}]
+    for raw_path in image_paths or []:
         img_path = Path(raw_path).expanduser()
         if not img_path.is_file():
             raise RuntimeError(f"Image file not found: {img_path}")
@@ -95,7 +121,35 @@ def build_user_content(
         parts.append(
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
         )
+    for raw_path in audio_paths or []:
+        b64, fmt = encode_audio_file(raw_path)
+        parts.append(
+            {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}}
+        )
     return parts
+
+
+def build_response_format(
+    json_mode: bool = False, schema_arg: str = ""
+) -> dict[str, object] | None:
+    if schema_arg.strip():
+        raw = schema_arg.strip()
+        candidate = Path(raw).expanduser()
+        if candidate.is_file():
+            raw = candidate.read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid JSON schema: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("JSON schema must be a JSON object.")
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": "response", "schema": parsed},
+        }
+    if json_mode:
+        return {"type": "json_object"}
+    return None
 
 
 def resolve_model(
@@ -256,6 +310,7 @@ def stream_chat(
     no_think: bool = False,
     temperature: float | None = None,
     show_stats: bool = False,
+    response_format: dict[str, object] | None = None,
 ) -> str:
     payload: dict[str, object] = {
         "model": model,
@@ -267,6 +322,8 @@ def stream_chat(
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     if temperature is not None:
         payload["temperature"] = temperature
+    if response_format is not None:
+        payload["response_format"] = response_format
 
     content_parts: list[str] = []
     in_thinking = False
@@ -589,3 +646,78 @@ def complete_text(
     sys.stdout.write("\n")
     sys.stdout.flush()
     return "".join(parts)
+
+
+def find_audio_model(
+    models: list[dict[str, object]], query: str | None = None
+) -> str | None:
+    if query:
+        return resolve_model(query, models, capability="audio")
+    audio_models = [
+        m for m in display_models(models) if "audio" in (m.get("capabilities") or [])
+    ]
+    if not audio_models:
+        raise RuntimeError(
+            "No audio-capable model found on llama-server. Run 'llama list' to check models."
+        )
+    if len(audio_models) == 1:
+        return str(audio_models[0]["id"])
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return select_model(audio_models, filter_display=False)
+    names = ", ".join(str(m["id"]) for m in audio_models)
+    raise RuntimeError(f"Multiple audio-capable models available; specify one: {names}")
+
+
+def transcribe_audio(
+    model: str,
+    audio_path: str,
+    language: str = "",
+    prompt: str = "",
+    stream: bool = True,
+    show_stats: bool = False,
+) -> str:
+    instruction = (
+        "Transcribe the speech in this audio accurately. "
+        "Output only the transcription text without commentary."
+    )
+    if language.strip():
+        instruction += f" Language: {language.strip()}."
+    if prompt.strip():
+        instruction += f" {prompt.strip()}"
+
+    content = build_user_content(instruction, audio_paths=[audio_path])
+    messages: list[dict[str, object]] = [{"role": "user", "content": content}]
+    if stream:
+        return stream_chat(
+            model,
+            messages,
+            no_think=True,
+            temperature=0.0,
+            show_stats=show_stats,
+        )
+
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    with httpx.Client(timeout=None) as client:
+        resp = client.post(f"{get_base_url()}/v1/chat/completions", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        data = resp.json()
+    choice_obj = (data.get("choices") or [{}])[0]
+    return str((choice_obj.get("message") or {}).get("content") or "").strip()
+
+
+def count_tokens(model: str, text: str) -> int:
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(
+            f"{get_base_url()}/tokenize",
+            json={"model": model, "content": text},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text.strip()}")
+        return len(resp.json().get("tokens") or [])

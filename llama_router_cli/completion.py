@@ -4,9 +4,10 @@ import sys
 
 
 def print_completion(shell: str) -> int:
-    cmds = "chat list ls ps pull stop embed rerank decide complete infill completion"
+    cmds = "chat list ls ps pull stop info transcribe stt embed rerank decide complete infill completion"
     flags = (
-        "--system --no-think --temp --stats --image --choices "
+        "--system --no-think --temp --stats --image --audio --file "
+        "--mic --duration --lang --schema --choices "
         "--top-n --max-tokens --suffix --json --url --version --help"
     )
     if shell == "bash":
@@ -30,7 +31,7 @@ def print_completion(shell: str) -> int:
             '    COMPREPLY=($(compgen -W "$models all" -- "$cur"))\n'
             '    return\n'
             '  fi\n'
-            '  if [[ "$prev" == "embed" || "$prev" == "rerank" || "$prev" == "decide" || "$prev" == "complete" || "$prev" == "infill" ]]; then\n'
+            '  if [[ "$prev" == "info" || "$prev" == "transcribe" || "$prev" == "stt" || "$prev" == "embed" || "$prev" == "rerank" || "$prev" == "decide" || "$prev" == "complete" || "$prev" == "infill" ]]; then\n'
             '    COMPREPLY=($(compgen -W "$models" -- "$cur"))\n'
             '    return\n'
             '  fi\n'
@@ -50,7 +51,7 @@ def print_completion(shell: str) -> int:
             '    _describe "command or model" cmds -- models\n'
             '  elif [[ "${words[2]}" == (pull|stop|unload) ]]; then\n'
             '    _describe "model" models -- "(all)"\n'
-            '  elif [[ "${words[2]}" == (embed|rerank|decide|complete|infill) ]]; then\n'
+            '  elif [[ "${words[2]}" == (info|transcribe|stt|embed|rerank|decide|complete|infill) ]]; then\n'
             '    _describe "model" models\n'
             '  elif [[ "${words[2]}" == "completion" ]]; then\n'
             '    compadd bash zsh fish\n'
@@ -65,12 +66,18 @@ def print_completion(shell: str) -> int:
             f'complete -c llama -n "__fish_use_subcommand" -a "{cmds}"\n'
             'complete -c llama -n "__fish_use_subcommand" -a "(llama _models 2>/dev/null)"\n'
             'complete -c llama -n "__fish_seen_subcommand_from pull stop unload" -a "(llama _models 2>/dev/null) all"\n'
-            'complete -c llama -n "__fish_seen_subcommand_from embed rerank decide complete infill" -a "(llama _models 2>/dev/null)"\n'
+            'complete -c llama -n "__fish_seen_subcommand_from info transcribe stt embed rerank decide complete infill" -a "(llama _models 2>/dev/null)"\n'
             'complete -c llama -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"\n'
             'complete -c llama -s s -l system -d "System prompt"\n'
             'complete -c llama -l no-think -d "Disable thinking traces"\n'
             'complete -c llama -s t -l temp -d "Sampling temperature"\n'
             'complete -c llama -s i -l image -d "Attach image file"\n'
+            'complete -c llama -s a -l audio -d "Attach audio file"\n'
+            'complete -c llama -s f -l file -d "Attach file (text, image, or audio)"\n'
+            'complete -c llama -l mic -d "Record audio from microphone"\n'
+            'complete -c llama -l duration -d "Recording duration in seconds"\n'
+            'complete -c llama -l lang -d "Language hint for transcribe"\n'
+            'complete -c llama -l schema -d "JSON Schema file or inline JSON"\n'
             'complete -c llama -l choices -d "Comma-separated choices for decide"\n'
             'complete -c llama -l top-n -d "Max results for rerank"\n'
             'complete -c llama -s n -l max-tokens -d "Max tokens for complete/infill"\n'
